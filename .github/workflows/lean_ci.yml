@@ -1,0 +1,237 @@
+name: Lean 4 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    name: Build and audit the formalization
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan and Lean 4 toolchain
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" show
+
+      - name: Fetch imported Mathlib modules and their dependencies
+        run: |
+          lake exe cache get \
+            Mathlib.Combinatorics.SetFamily.Intersecting \
+            Mathlib.Combinatorics.SetFamily.KruskalKatona \
+            Mathlib.Data.Finset.Sort \
+            Mathlib.Data.Fintype.Perm \
+            Mathlib.Tactic.Ring
+
+      - name: Build memory-intensive boards one at a time
+        env:
+          LEAN_NUM_THREADS: "1"
+        run: |
+          lake build K4.Single.ShortPathBoards
+          lake build K4.Eleven.ShadowTables
+          lake build K4.Local.HeavyBoards
+
+      - name: Build all Lean 4 modules
+        env:
+          LEAN_NUM_THREADS: "2"
+        run: lake build
+
+      - name: Check source tokens, expanded statements and axiom dependencies
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          forbidden = re.compile(
+              r"\b(sorry|admit|axiom|unsafe|implemented_by|extern|native_decide|"
+              r"sorryAx|ofReduceBool|ofReduceNat|skipKernelTC|opaque|partial|constant|trustCompiler|csimp|lcProof)\b"
+          )
+
+          def strip_comments(source):
+              """Remove Lean line and nested block comments. Keep token boundaries and line numbers."""
+              out = []
+              i = depth = 0
+              while i < len(source):
+                  if source.startswith("/-", i):
+                      depth += 1
+                      i += 2
+                      out.append(" ")
+                  elif depth:
+                      if source.startswith("-/", i):
+                          depth -= 1
+                          i += 2
+                      else:
+                          if source[i] == "\n":
+                              out.append("\n")
+                          i += 1
+                  elif source.startswith("--", i):
+                      i = source.find("\n", i)
+                      if i < 0:
+                          break
+                  elif source.startswith("'\"'", i):
+                      out.append(" ")
+                      i += 3
+                  elif source[i] == '"':
+                      # Treat comment delimiters inside strings as data.
+                      i += 1
+                      while i < len(source) and source[i] != '"':
+                          if source[i] == "\n":
+                              out.append("\n")
+                          i += 2 if source[i] == "\\" else 1
+                      if i >= len(source):
+                          raise ValueError("unclosed string")
+                      out.append(" ")
+                      i += 1
+                  else:
+                      out.append(source[i])
+                      i += 1
+              if depth:
+                  raise ValueError("unclosed block comment")
+              return "".join(out)
+
+          def scan():
+              sample = '/- outer /- opaque -/ sorry -/ -- axiom\n"--" /- partial -/ unsafe'
+              if forbidden.findall(strip_comments(sample)) != ["unsafe"]:
+                  raise RuntimeError("comment scanner self-test failed")
+              for term in ("sorryAx", "Lean.ofReduceBool", "Lean.ofReduceNat"):
+                  if not forbidden.search(strip_comments(term)):
+                      raise RuntimeError(f"unrecognized forbidden reference {term}")
+              paths = [p for p in sorted(pathlib.Path(".").rglob("*.lean"))
+                       if ".lake" not in p.parts and ".git" not in p.parts]
+              if not paths:
+                  raise RuntimeError("no Lean sources")
+              errors = []
+              for p in paths:
+                  src = strip_comments(p.read_text(encoding="utf-8"))
+                  for line, row in enumerate(src.splitlines(), 1):
+                      for hit in forbidden.finditer(row):
+                          errors.append(f"{p}:{line}: {hit.group()}")
+              if errors:
+                  raise SystemExit("\n".join(errors))
+              print(f"Checked {len(paths)} Lean sources")
+
+          decls = [
+              "K4.Master.global_general_bound",
+              "K4.Master.bounded_cap_unconditional",
+              "K4.Master.finite_hm_unconditional",
+              "K4.Master.no_single_gap",
+              "K4.Master.no_double_gap",
+              "K4.Master.schrijver_all_ge_eight",
+              "K4.Master.schrijver_unconditional",
+              "K4.Master.full_of_schrijver",
+              "K4.Master.positive_multiplicity_of_schrijver",
+              "K4.Master.constant_stahl_k4_of_schrijver",
+              "K4.Master.finite_equivalence_of_schrijver",
+              "K4.Master.stahl_k4_full",
+              "K4.Master.stahl_k4_positive_multiplicity",
+              "K4.Master.stahl_k4_constant",
+              "K4.Master.stahl_k4_tests",
+              "K4.Master.stahl_k4_finite_equivalence",
+              "K4.Master.through_ten_unconditional",
+              "K4.Master.through_eleven_unconditional",
+              "K4.Master.stahl_kg11_4",
+              "K4.Master.stahl_11_4_45_eq_126",
+              "schrijver_all_ge_eight",
+              "schrijver_unconditional",
+              "stahl_k4_full",
+              "stahl_k4_positive_multiplicity",
+              "stahl_k4_constant",
+              "stahl_k4_tests",
+              "K4.Schrijver.schrijver_chromatic_lower_bound",
+          ]
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+
+          def verify_reports(output):
+              report = re.compile(
+                  r"^'([^'\n]+)'\s+(?:depends on axioms:\s*\[([^\]]*)\]|"
+                  r"does not depend on any axioms)\.?\s*$", re.M)
+              if len(set(decls)) != len(decls):
+                  raise RuntimeError("Duplicate declaration in audit list")
+              seen = set()
+              for name, body in report.findall(output):
+                  if name not in decls or name in seen:
+                      raise SystemExit(f"Unexpected or duplicate report for {name}")
+                  seen.add(name)
+                  extra = {x.strip() for x in body.split(",") if x.strip()} - allowed
+                  if extra:
+                      raise SystemExit(f"Unexpected axioms on {name}: {extra}")
+              if seen != set(decls):
+                  raise SystemExit(f"Missing reports for {set(decls) - seen}")
+              print(f"Checked axiom reports for {len(seen)} declarations")
+
+          specification = r'''import FullStahlK4
+
+          -- State the public claims directly in terms of subsets, palettes and disjointness.
+          namespace PublicationChecks
+
+          abbrev Four (n : ℕ) := {A : Finset (Fin n) // A.card = 4}
+
+          def Legal {n t : ℕ} (d : Four n → ℕ) (P : Four n → Finset (Fin t)) : Prop :=
+            (∀ A, (P A).card = d A) ∧
+              (∀ ⦃A B : Four n⦄, Disjoint A.val B.val → Disjoint (P A) (P B))
+
+          def Optimum {n : ℕ} (d : Four n → ℕ) (b : ℕ) : Prop :=
+            (∃ P : Four n → Finset (Fin b), Legal d P) ∧
+              ∀ t : ℕ, ∀ P : Four n → Finset (Fin t), Legal d P → b ≤ t
+
+          def Weighted : Prop :=
+            ∀ {n : ℕ}, 8 ≤ n → ∀ (w : Fin n → ℕ) (q r : ℕ), 1 ≤ r → r ≤ 4 →
+              Optimum (n := n) (fun A => 4 * q + r + A.val.sum w)
+                ((∑ i, w i) + n * q + (n - 8) + 2 * r)
+
+          example : Weighted := K4.Master.stahl_k4_full
+          example : Weighted := stahl_k4_full
+
+          example {n : ℕ} (hn : 8 ≤ n) (w : Fin n → ℕ) (s : ℕ) (hs : 0 < s) :
+              Optimum (n := n) (fun A => s + A.val.sum w)
+                ((∑ i, w i) + n * ((s - 1) / 4) + (n - 8) + 2 * ((s - 1) % 4 + 1)) :=
+            K4.Master.stahl_k4_positive_multiplicity hn w s hs
+
+          example {n : ℕ} (hn : 8 ≤ n) (q r : ℕ) (hr : 1 ≤ r) (h4 : r ≤ 4) :
+              Optimum (n := n) (fun _ => 4 * q + r) (n * q + (n - 8) + 2 * r) :=
+            K4.Master.stahl_k4_constant hn q r hr h4
+
+          example : Optimum (n := 11) (fun _ => 45) 126 :=
+            K4.Master.stahl_11_4_45_eq_126
+
+          def indexAt (n : ℕ) : ℕ :=
+            if n ≤ 11 then 3 else if n = 12 then 4 else if n ≤ 15 then 5
+            else if n ≤ 20 then 4 else if n ≤ 24 then 3 else if n ≤ 28 then 2 else 1
+
+          def Benchmarks : Prop :=
+            ∀ n : ℕ, 11 ≤ n → n ≤ 32 →
+              ∀ P : Four n → Finset (Fin (n * indexAt n + (n - 7))),
+                ¬ Legal (n := n) (fun _ => 4 * indexAt n + 1) P
+
+          example : Weighted ↔ Benchmarks := K4.Master.stahl_k4_finite_equivalence
+
+          abbrev StableSets (n k : ℕ) :=
+            {S : Finset (Fin n) // S.card = k ∧
+              ∀ i ∈ S, ∀ j ∈ S, i.val + 1 ≠ j.val ∧ (i.val + 1 = n → j.val ≠ 0)}
+
+          example {n k : ℕ} (hk : 1 ≤ k) (hn : 2 * k ≤ n)
+              (χ : StableSets n k → Fin (n - 2 * k + 1)) :
+              ∃ A B : StableSets n k, Disjoint A.val B.val ∧ χ A = χ B :=
+            K4.Schrijver.schrijver_chromatic_lower_bound hk hn χ
+
+          end PublicationChecks
+          '''
+
+          if __name__ == "__main__":
+              scan()
+              snippet = specification + "".join(f"#print axioms {d}\n" for d in decls)
+              res = subprocess.run(["lake", "env", "lean", "--stdin"], input=snippet,
+                                   text=True, capture_output=True)
+              print(res.stdout)
+              if res.stderr:
+                  print(res.stderr, file=sys.stderr)
+              res.check_returncode()
+              verify_reports(res.stdout)
+          PY
