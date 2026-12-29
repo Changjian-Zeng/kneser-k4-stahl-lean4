@@ -1,6 +1,8 @@
 # Stahl’s conjecture for 4-uniform Kneser graphs in Lean 4
 
 [![Lean 4 CI](https://github.com/Changjian-Zeng/kneser-k4-stahl-lean4/actions/workflows/lean_ci.yml/badge.svg)](https://github.com/Changjian-Zeng/kneser-k4-stahl-lean4/actions/workflows/lean_ci.yml)
+[![Paper DOI 10.5281/zenodo.25734437](https://img.shields.io/badge/Paper_DOI-10.5281%2Fzenodo.25734437-0077B6)](https://doi.org/10.5281/zenodo.25734437)
+[![Software DOI 10.5281/zenodo.25734406](https://img.shields.io/badge/Software_DOI-10.5281%2Fzenodo.25734406-087F68)](https://doi.org/10.5281/zenodo.25734406)
 
 This repository formalizes the weighted and constant-multiplicity formulas for the graph `KG(n, 4)`. Its vertices are the four-element subsets of `Fin n`. Disjoint vertices must receive disjoint palettes.
 
